@@ -262,15 +262,39 @@ mount_system(){
 }
 unmount_system(){ mountpoint -q "$MNT" && umount -l "$MNT" 2>/dev/null || true; }
 
+# ---- RetroArch's own C runtime ----------------------------------------------
+# ROCKNIX's RetroArch and cores are built against ROCKNIX's glibc, which can be
+# newer than PanicOS's (20261101 needs GLIBC_2.44; PanicOS 1.0 has 2.43). The
+# system glibc is never touched: the image's glibc, its loader and the C++
+# runtime go into $PREFIX/rt, and RetroArch is started through that loader
+# (config/retroarch.sh). Programs built for an older glibc run on a newer one,
+# so the system's GPU / audio libs still load under it.
+RT_LIBS="ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libmvec.so.1 libpthread.so.0 libdl.so.2 librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1 libstdc++.so.6 libgcc_s.so.1"
+bundle_runtime(){  # $1=rt dir  $2=mounted rocknix root
+  local rt="$1" mnt="$2" f src
+  rm -rf "$rt"; mkdir -p "$rt"
+  for f in $RT_LIBS; do
+    src=$(find "$mnt/usr/lib" "$mnt/lib" -maxdepth 1 -name "$f" 2>/dev/null | head -1)
+    if [ -n "$src" ]; then cp -Lf "$src" "$rt/$f"; else warn "runtime: $f not in ROCKNIX $RKVER"; fi
+  done
+  chmod 0755 "$rt/ld-linux-aarch64.so.1" 2>/dev/null || true
+  log "runtime: $(ls "$rt" | wc -l | tr -d ' ') libs from ROCKNIX $RKVER (glibc $(strings "$rt/libc.so.6" 2>/dev/null | grep -m1 -o 'GNU C Library[^.]*version [0-9.]*' | grep -o '[0-9][0-9.]*$'))"
+}
+rtld(){  # the loader for a retroarch tree: its own runtime's, else the system's
+  if [ -x "$1/rt/ld-linux-aarch64.so.1" ]; then echo "$1/rt/ld-linux-aarch64.so.1"; else echo "$LD"; fi
+}
+
 # ---- resolve full shared-lib closure into a lib dir from a mounted SYSTEM ---
 resolve_into(){  # $1=libdir  $2=retroarch bin  $3=cores dir  $4=mounted rocknix root
   local libdir="$1" bin="$2" coresdir="$3" mnt="$4" changed=1 i=0 miss so src
+  local tree; tree="$(dirname "$libdir")"
+  local ld; ld="$(rtld "$tree")"
   mkdir -p "$libdir"
-  export LD_LIBRARY_PATH="$libdir:/usr/lib:/lib"
+  local lp="$tree/rt:$libdir:/usr/lib:/lib"   # only for the traces: the shell's own tools keep the system libc
   while [ "$changed" = 1 ] && [ "$i" -lt 25 ]; do
     changed=0; i=$((i+1))
-    miss=$( { LD_TRACE_LOADED_OBJECTS=1 "$LD" "$bin"
-              for c in "$coresdir"/*_libretro.so; do LD_TRACE_LOADED_OBJECTS=1 "$LD" "$c"; done
+    miss=$( { LD_LIBRARY_PATH="$lp" LD_TRACE_LOADED_OBJECTS=1 "$ld" "$bin"
+              for c in "$coresdir"/*_libretro.so; do LD_LIBRARY_PATH="$lp" LD_TRACE_LOADED_OBJECTS=1 "$ld" "$c"; done
             } 2>&1 | awk '/not found/{print $1}' | sort -u )
     for so in $miss; do
       src=$(find "$mnt/usr/lib" -maxdepth 1 -name "$so" 2>/dev/null | head -1)
@@ -315,6 +339,7 @@ graft_scoped(){  # SCOPE set; $MNT mounted
     else warn "core '$c' not in ROCKNIX $RKVER — skipping"; fi
   done
   [ "$got" -gt 0 ] || warn "no installable cores for $SCOPE"
+  [ -x "$PREFIX/rt/ld-linux-aarch64.so.1" ] || bundle_runtime "$PREFIX/rt" "$MNT"
   resolve_into "$PREFIX/lib" "$PREFIX/bin/retroarch" "$PREFIX/cores" "$MNT"
   echo "$RKVER" > "$INSTALLED_MARK"; want_key > "$CORES_MARK"
   unmount_system
@@ -349,10 +374,11 @@ graft(){
     done
   fi
   log "  cores staged: $(ls "$STAGE/cores/"*_libretro.so 2>/dev/null | wc -l | tr -d ' ')"
+  bundle_runtime "$STAGE/rt" "$MNT"
   resolve_into "$STAGE/lib" "$STAGE/bin/retroarch" "$STAGE/cores" "$MNT"
   mkdir -p "$PREFIX"
-  rm -rf "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/cores" "$PREFIX/autoconfig"
-  mv "$STAGE/bin" "$STAGE/lib" "$STAGE/cores" "$STAGE/autoconfig" "$PREFIX/"
+  rm -rf "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/cores" "$PREFIX/autoconfig" "$PREFIX/rt"
+  mv "$STAGE/bin" "$STAGE/lib" "$STAGE/cores" "$STAGE/autoconfig" "$STAGE/rt" "$PREFIX/"
   echo "$RKVER"   > "$INSTALLED_MARK"
   want_key        > "$CORES_MARK"
   copy_qol 1
@@ -463,12 +489,12 @@ main(){
   render_configs   # AFTER graft, so es_systems reflects what's actually installed
 
   # self-test: binary + every installed core resolve cleanly
-  export LD_LIBRARY_PATH="$PREFIX/lib:/usr/lib:/lib"
-  local bad=0 m
-  m=$(LD_TRACE_LOADED_OBJECTS=1 "$LD" "$PREFIX/bin/retroarch" 2>&1 | grep -i 'not found' || true)
+  local lp="$PREFIX/rt:$PREFIX/lib:/usr/lib:/lib"
+  local bad=0 m ld; ld="$(rtld "$PREFIX")"
+  m=$(LD_LIBRARY_PATH="$lp" LD_TRACE_LOADED_OBJECTS=1 "$ld" "$PREFIX/bin/retroarch" 2>&1 | grep -i 'not found' || true)
   [ -n "$m" ] && { warn "retroarch unresolved: $m"; bad=1; }
   for c in "$PREFIX"/cores/*_libretro.so; do
-    m=$(LD_TRACE_LOADED_OBJECTS=1 "$LD" "$c" 2>&1 | grep -i 'not found' || true)
+    m=$(LD_LIBRARY_PATH="$lp" LD_TRACE_LOADED_OBJECTS=1 "$ld" "$c" 2>&1 | grep -i 'not found' || true)
     [ -n "$m" ] && { warn "$(basename "$c") unresolved: $m"; bad=1; }
   done
   [ "$bad" = 0 ] && log "self-test OK: retroarch + $(ls "$PREFIX"/cores/*_libretro.so | wc -l | tr -d ' ') cores resolve cleanly"
